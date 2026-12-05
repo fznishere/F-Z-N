@@ -1,7 +1,6 @@
-
 name: Build signed INS4N3 APK
 
-'on':
+on:
   workflow_dispatch:
   push:
     branches:
@@ -25,92 +24,160 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           if [[ -f "$GITHUB_WORKSPACE/package.json" ]]; then
             echo "path=." >> "$GITHUB_OUTPUT"
-
-          elif [[ -f "$GITHUB_WORKSPACE/ins4n3-source.zip" ]]; then
+          elif [[ -f "$GITHUB_WORKSPACE/.github/workflows/ins4n3-source.zip" ]]; then
             mkdir -p "$GITHUB_WORKSPACE/_ins4n3_source"
-
-            unzip -q "ins4n3-source.zip" -d "$GITHUB_WORKSPACE/_ins4n3_source"
-
+            unzip -q "$GITHUB_WORKSPACE/.github/workflows/ins4n3-source.zip" -d "$GITHUB_WORKSPACE/_ins4n3_source"
             test -f "$GITHUB_WORKSPACE/_ins4n3_source/package.json"
-
             echo "path=_ins4n3_source" >> "$GITHUB_OUTPUT"
-
           else
-            echo "ERROR: Expo project not found!"
-            echo "Upload ins4n3-source.zip or keep package.json in repository root."
+            echo "No Expo project found. Put the source in the repository root or store ins4n3-source.zip under .github/workflows/." >&2
             exit 1
           fi
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.12.0
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: ${{ steps.project.outputs.path }}/package-lock.json
-
-      - name: Install dependencies
-        working-directory: ${{ steps.project.outputs.path }}
-        run: npm ci
+          cache: pnpm
+          cache-dependency-path: ${{ steps.project.outputs.path }}/pnpm-lock.yaml
 
       - name: Set up Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
+          cache: gradle
 
-      - name: Set up Expo and EAS
-        working-directory: ${{ steps.project.outputs.path }}
-        run: |
-          npm install --global eas-cli
-          npx expo --version
-          eas --version
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.1.12297006 cmake;3.22.1'
 
-      - name: Check Expo project configuration
-        working-directory: ${{ steps.project.outputs.path }}
-        run: |
-          npx expo config --type public
-          npx expo-doctor || true
+      - name: Install JavaScript dependencies
+        working-directory: ${{ github.workspace }}/${{ steps.project.outputs.path }}
+        run: pnpm install --frozen-lockfile
 
-      - name: Build signed Android APK
-        working-directory: ${{ steps.project.outputs.path }}
+      - name: Generate Android project from Expo config
+        working-directory: ${{ github.workspace }}/${{ steps.project.outputs.path }}
         env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          CI: '1'
+        run: pnpm exec expo prebuild --platform android --no-install
+
+      - name: Prepare APK signing
+        working-directory: ${{ github.workspace }}/${{ steps.project.outputs.path }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
         run: |
           set -euo pipefail
+          key_file="android/app/ins4n3-release.p12"
+          mkdir -p android/app
 
-          if [[ -z "${EXPO_TOKEN:-}" ]]; then
-            echo "Missing GitHub secret: EXPO_TOKEN"
-            exit 1
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            : "${ANDROID_KEYSTORE_PASSWORD:?Set ANDROID_KEYSTORE_PASSWORD}"
+            : "${ANDROID_KEY_ALIAS:?Set ANDROID_KEY_ALIAS}"
+            : "${ANDROID_KEY_PASSWORD:?Set ANDROID_KEY_PASSWORD}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$key_file"
+          else
+            if [[ -n "${ANDROID_KEYSTORE_PASSWORD:-}${ANDROID_KEY_ALIAS:-}${ANDROID_KEY_PASSWORD:-}" ]]; then
+              echo "Signing secrets are incomplete. Set all four Android signing secrets, or remove them all to use a one-run key." >&2
+              exit 1
+            fi
+            ANDROID_KEY_ALIAS='ins4n3'
+            ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+            ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -v \
+              -keystore "$key_file" \
+              -storetype PKCS12 \
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+              -keypass "$ANDROID_KEY_PASSWORD" \
+              -alias "$ANDROID_KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname 'CN=INS4N3, OU=Mobile, O=INS4N3, C=US'
           fi
 
-          eas build --platform android --profile preview --non-interactive --wait
+          {
+            printf 'ANDROID_KEYSTORE_PASSWORD=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'ANDROID_KEY_ALIAS=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'ANDROID_KEY_PASSWORD=%s\n' "$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
 
-      - name: Download APK from EAS
-        working-directory: ${{ steps.project.outputs.path }}
+          python3 - <<'PY'
+          from pathlib import Path
+
+          gradle = Path('android/app/build.gradle')
+          text = gradle.read_text()
+          old_signing = "\n".join([
+              "    signingConfigs {",
+              "        debug {",
+              "            storeFile file('debug.keystore')",
+              "            storePassword 'android'",
+              "            keyAlias 'androiddebugkey'",
+              "            keyPassword 'android'",
+              "        }",
+              "    }",
+          ])
+          new_signing = "\n".join([
+              "    signingConfigs {",
+              "        debug {",
+              "            storeFile file('debug.keystore')",
+              "            storePassword 'android'",
+              "            keyAlias 'androiddebugkey'",
+              "            keyPassword 'android'",
+              "        }",
+              "        release {",
+              "            storeFile file('ins4n3-release.p12')",
+              "            storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')",
+              "            keyAlias System.getenv('ANDROID_KEY_ALIAS')",
+              "            keyPassword System.getenv('ANDROID_KEY_PASSWORD')",
+              "        }",
+              "    }",
+          ])
+          if text.count(old_signing) != 1:
+              raise SystemExit('Unexpected Expo Gradle signing block; refusing to make an unsafe patch.')
+          text = text.replace(old_signing, new_signing, 1)
+          build_types = text.index('    buildTypes {')
+          release_block = text.index('        release {', build_types)
+          old_release_signing = '            signingConfig signingConfigs.debug'
+          location = text.find(old_release_signing, release_block)
+          if location < 0:
+              raise SystemExit('Could not find the generated release signingConfig to replace.')
+          text = text[:location] + '            signingConfig signingConfigs.release' + text[location + len(old_release_signing):]
+          gradle.write_text(text)
+          PY
+
+      - name: Build and verify signed APK
+        working-directory: ${{ github.workspace }}/${{ steps.project.outputs.path }}
+        shell: bash
         run: |
           set -euo pipefail
+          chmod +x android/gradlew
+          (cd android && ./gradlew --no-daemon --stacktrace assembleRelease)
+          apk='android/app/build/outputs/apk/release/app-release.apk'
+          test -s "$apk"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+          apksigner="$(find "$sdk_root/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          "$apksigner" verify --verbose --print-certs "$apk"
+          output="$GITHUB_WORKSPACE/INS4N3-v1.0.0-${GITHUB_RUN_NUMBER}.apk"
+          cp "$apk" "$output"
+          printf '## INS4N3 APK build\n\n- Version: `1.0.0`\n- Package ID: `space.manus.moviebox.t003148019780397`\n- APK: `%s`\n- Size: `%s` bytes\n- Signature: verified with `apksigner`\n' \
+            "$(basename "$output")" "$(stat -c%s "$output")" >> "$GITHUB_STEP_SUMMARY"
 
-          APK_URL="$(eas build:list --platform android --status finished --limit 1 --json | node -e '
-          let s="";
-          process.stdin.on("data",d=>s+=d);
-          process.stdin.on("end",()=>{
-            const builds=JSON.parse(s);
-            const url=builds[0]?.artifacts?.buildUrl;
-            if(!url) process.exit(1);
-            console.log(url);
-          });')"
-
-          curl -fL "$APK_URL" -o "$GITHUB_WORKSPACE/INS4N3.apk"
-
-          test -s "$GITHUB_WORKSPACE/INS4N3.apk"
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v6
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v7
         with:
-          name: INS4N3-APK
-          path: INS4N3.apk
+          name: INS4N3-v1.0.0-run-${{ github.run_number }}
+          path: ${{ github.workspace }}/INS4N3-v1.0.0-${{ github.run_number }}.apk
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
